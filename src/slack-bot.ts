@@ -1,4 +1,6 @@
 import App from "@slack/bolt";
+import { readFile } from "fs/promises";
+import { markdownToSlack } from "./slack-format.js";
 
 export interface SlackBotOptions {
   botToken: string;
@@ -14,12 +16,19 @@ export interface SlackFile {
   url_private?: string;
 }
 
-export interface SlackMessage {
+export interface IncomingMessage {
   text: string;
   files: SlackFile[];
+  /** The thread_ts this message belongs to (undefined for top-level messages) */
+  threadTs: string | undefined;
+  /** The ts of this specific message (used as threadTs for new threads) */
+  messageTs: string;
+  /** User ID of the sender */
+  userId: string;
 }
 
-export type MessageHandler = (message: SlackMessage) => void;
+export type MessageHandler = (message: IncomingMessage) => void;
+export type ReactionHandler = (threadTs: string, emoji: string, userId: string) => void;
 
 const UPDATE_DEBOUNCE_MS = 2000;
 
@@ -27,10 +36,9 @@ export class SlackBot {
   private app: InstanceType<typeof App.App>;
   private channelId: string;
   private botUserId: string | null = null;
+  private botToken: string;
 
-  // Debounced update queue: keeps only the latest text per message ts.
-  // A flush is scheduled after UPDATE_DEBOUNCE_MS. If new text arrives
-  // before the flush fires, the old text is discarded and the timer resets.
+  // Debounced update queue
   private pendingUpdates = new Map<string, string>();
   private updateTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private updateInFlight = new Set<string>();
@@ -42,6 +50,7 @@ export class SlackBot {
       socketMode: true,
     });
     this.channelId = options.channelId;
+    this.botToken = options.botToken;
   }
 
   async start(): Promise<void> {
@@ -51,28 +60,12 @@ export class SlackBot {
   }
 
   onMessage(handler: MessageHandler): void {
-    // Catch-all to see if ANY events arrive
     this.app.event("message", async ({ event }) => {
-      console.error(`[slack:event] message event received:`, JSON.stringify(event).slice(0, 500));
-
       const msg = event as unknown as Record<string, unknown>;
 
-      if (msg.channel !== this.channelId) {
-        console.error(`[slack:event] filtered: wrong channel (${msg.channel} !== ${this.channelId})`);
-        return;
-      }
-      if (msg.bot_id) {
-        console.error(`[slack:event] filtered: bot message`);
-        return;
-      }
-      if (msg.subtype && msg.subtype !== "file_share") {
-        console.error(`[slack:event] filtered: subtype=${msg.subtype}`);
-        return;
-      }
-      if (msg.thread_ts) {
-        console.error(`[slack:event] filtered: thread reply`);
-        return;
-      }
+      if (msg.channel !== this.channelId) return;
+      if (msg.bot_id) return;
+      if (msg.subtype && msg.subtype !== "file_share") return;
 
       const files = ((msg.files as SlackFile[] | undefined) || []).map((f) => ({
         id: f.id,
@@ -82,37 +75,75 @@ export class SlackBot {
         url_private: f.url_private,
       }));
 
-      if (!msg.text && files.length === 0) {
-        console.error(`[slack:event] filtered: no text and no files`);
-        return;
-      }
+      if (!msg.text && files.length === 0) return;
 
-      console.error(`[slack:event] passing to handler: text="${((msg.text as string) || "").slice(0, 100)}" files=${files.length}`);
-      handler({ text: (msg.text as string) || "", files });
+      const messageTs = msg.ts as string;
+      const threadTs = msg.thread_ts as string | undefined;
+      const userId = msg.user as string;
+
+      console.error(
+        `[slack] message: ts=${messageTs} thread=${threadTs || "top-level"} ` +
+        `text="${((msg.text as string) || "").slice(0, 80)}" files=${files.length}`
+      );
+
+      handler({
+        text: (msg.text as string) || "",
+        files,
+        threadTs,
+        messageTs,
+        userId,
+      });
     });
   }
 
+  onReaction(handler: ReactionHandler): void {
+    this.app.event("reaction_added", async ({ event }) => {
+      const reaction = event as unknown as {
+        reaction: string;
+        user: string;
+        item: { type: string; channel: string; ts: string };
+      };
+
+      if (reaction.item.channel !== this.channelId) return;
+      if (reaction.item.type !== "message") return;
+
+      console.error(
+        `[slack] reaction: :${reaction.reaction}: on ts=${reaction.item.ts} by ${reaction.user}`
+      );
+
+      // For reactions on thread replies, we need to find the parent thread.
+      // But for top-level messages, the ts IS the thread_ts.
+      // We pass the message ts and let the handler figure out the thread.
+      handler(reaction.item.ts, reaction.reaction, reaction.user);
+    });
+  }
+
+  /** Post a top-level message in the channel */
   async postMessage(text: string): Promise<string> {
     const result = await this.app.client.chat.postMessage({
       channel: this.channelId,
-      text,
+      text: markdownToSlack(text),
       mrkdwn: true,
     });
     return result.ts as string;
   }
 
-  /**
-   * Debounced message update. Only the most recent text for a given ts
-   * is kept. Flushes at most once per UPDATE_DEBOUNCE_MS, and waits for
-   * any in-flight update to finish before sending the next one.
-   */
-  queueUpdate(ts: string, text: string): void {
-    console.error(`[slack] queueUpdate ts=${ts} textLen=${text.length}`);
-    this.pendingUpdates.set(ts, text);
+  /** Post a reply in a thread */
+  async postThreadReply(threadTs: string, text: string): Promise<string> {
+    const result = await this.app.client.chat.postMessage({
+      channel: this.channelId,
+      thread_ts: threadTs,
+      text: markdownToSlack(text),
+      mrkdwn: true,
+    });
+    return result.ts as string;
+  }
 
+  /** Debounced message update */
+  queueUpdate(ts: string, text: string): void {
+    this.pendingUpdates.set(ts, text);
     const existing = this.updateTimers.get(ts);
     if (existing) clearTimeout(existing);
-
     this.updateTimers.set(
       ts,
       setTimeout(() => this.flushUpdate(ts), UPDATE_DEBOUNCE_MS)
@@ -123,7 +154,6 @@ export class SlackBot {
     this.updateTimers.delete(ts);
 
     if (this.updateInFlight.has(ts)) {
-      console.error(`[slack] flushUpdate ts=${ts} — in-flight, rescheduling`);
       this.updateTimers.set(
         ts,
         setTimeout(() => this.flushUpdate(ts), UPDATE_DEBOUNCE_MS)
@@ -135,16 +165,14 @@ export class SlackBot {
     if (text === undefined) return;
     this.pendingUpdates.delete(ts);
 
-    console.error(`[slack] flushUpdate ts=${ts} — sending chat.update (${text.length} chars)`);
     this.updateInFlight.add(ts);
     try {
       await this.app.client.chat.update({
         channel: this.channelId,
         ts,
-        text,
+        text: markdownToSlack(text),
         mrkdwn: true,
       });
-      console.error(`[slack] flushUpdate ts=${ts} — success`);
     } catch (err) {
       console.error("[slack] chat.update failed:", err);
     } finally {
@@ -152,49 +180,23 @@ export class SlackBot {
     }
   }
 
-  /**
-   * Immediately flush any pending update for a ts (used for the final message).
-   * Waits for in-flight updates to finish first.
-   */
+  /** Immediately flush any pending update for a ts */
   async flushAndUpdate(ts: string, text: string): Promise<void> {
-    console.error(`[slack] flushAndUpdate ts=${ts} — final message (${text.length} chars)`);
     const timer = this.updateTimers.get(ts);
     if (timer) clearTimeout(timer);
     this.updateTimers.delete(ts);
     this.pendingUpdates.delete(ts);
 
     while (this.updateInFlight.has(ts)) {
-      console.error(`[slack] flushAndUpdate ts=${ts} — waiting for in-flight`);
       await new Promise((r) => setTimeout(r, 100));
     }
 
     await this.app.client.chat.update({
       channel: this.channelId,
       ts,
-      text,
+      text: markdownToSlack(text),
       mrkdwn: true,
     });
-    console.error(`[slack] flushAndUpdate ts=${ts} — done`);
-  }
-
-  async postThreadReply(threadTs: string, text: string): Promise<string> {
-    const result = await this.app.client.chat.postMessage({
-      channel: this.channelId,
-      thread_ts: threadTs,
-      text,
-      mrkdwn: true,
-    });
-    return result.ts as string;
-  }
-
-  async downloadFile(url: string): Promise<Buffer> {
-    const response = await fetch(url, {
-      headers: { Authorization: `Bearer ${this.app.client.token}` },
-    });
-    if (!response.ok) {
-      throw new Error(`Failed to download file: ${response.status} ${response.statusText}`);
-    }
-    return Buffer.from(await response.arrayBuffer());
   }
 
   async addReaction(ts: string, emoji: string): Promise<void> {
@@ -207,5 +209,63 @@ export class SlackBot {
     } catch {
       // Reaction may already exist
     }
+  }
+
+  async removeReaction(ts: string, emoji: string): Promise<void> {
+    try {
+      await this.app.client.reactions.remove({
+        channel: this.channelId,
+        timestamp: ts,
+        name: emoji,
+      });
+    } catch {
+      // Reaction may not exist
+    }
+  }
+
+  /** Upload a log file as a snippet in a thread */
+  async uploadLogToThread(threadTs: string, logPath: string): Promise<void> {
+    try {
+      const content = await readFile(logPath, "utf-8");
+      if (!content.trim()) return;
+
+      await this.app.client.filesUploadV2({
+        channel_id: this.channelId,
+        thread_ts: threadTs,
+        content,
+        filename: "activity.log",
+        title: "Activity Log",
+      });
+    } catch (err) {
+      console.error("[slack] failed to upload log file:", err);
+    }
+  }
+
+  async downloadFile(url: string): Promise<Buffer> {
+    const response = await fetch(url, {
+      headers: { Authorization: `Bearer ${this.botToken}` },
+    });
+    if (!response.ok) {
+      throw new Error(`Failed to download file: ${response.status} ${response.statusText}`);
+    }
+    return Buffer.from(await response.arrayBuffer());
+  }
+
+  /** Look up the parent thread_ts for a message (for reactions on thread replies) */
+  async getThreadTs(messageTs: string): Promise<string | undefined> {
+    try {
+      const result = await this.app.client.conversations.replies({
+        channel: this.channelId,
+        ts: messageTs,
+        limit: 1,
+      });
+      const messages = result.messages as Array<{ thread_ts?: string; ts: string }> | undefined;
+      if (messages && messages.length > 0) {
+        return messages[0].thread_ts || messages[0].ts;
+      }
+    } catch {
+      // Message might not exist or not be in a thread
+    }
+    return undefined;
   }
 }

@@ -214,6 +214,10 @@ export class ClaudeSession extends EventEmitter {
     return this.sessionId;
   }
 
+  setSessionId(id: string): void {
+    this.sessionId = id;
+  }
+
   isProcessing(): boolean {
     return this.activeProcess !== null;
   }

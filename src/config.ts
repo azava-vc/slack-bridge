@@ -36,6 +36,8 @@ const configSchema = z.object({
   maxBudgetUsd: z.number().positive().optional(),
   systemPrompt: z.string().optional(),
   streamToSlack: z.boolean(),
+  maxConcurrent: z.number().int().positive(),
+  sessionTtlHours: z.number().positive(),
 });
 
 export type BridgeConfig = z.infer<typeof configSchema>;
@@ -59,6 +61,12 @@ export function loadConfig(): BridgeConfig {
       : undefined,
     systemPrompt: process.env.CLAUDE_SYSTEM_PROMPT || undefined,
     streamToSlack: process.env.BRIDGE_STREAM !== "false",
+    maxConcurrent: process.env.BRIDGE_MAX_CONCURRENT
+      ? parseInt(process.env.BRIDGE_MAX_CONCURRENT, 10)
+      : 5,
+    sessionTtlHours: process.env.BRIDGE_SESSION_TTL_HOURS
+      ? parseFloat(process.env.BRIDGE_SESSION_TTL_HOURS)
+      : 48,
   });
 
   return config;

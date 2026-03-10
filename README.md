@@ -1,6 +1,8 @@
 # slack-bridge
 
-Talk to [Claude Code](https://docs.anthropic.com/en/docs/claude-code) from Slack. Type a message in a Slack channel, get a response from Claude Code running on your machine -- like a remote terminal.
+Talk to [Claude Code](https://docs.anthropic.com/en/docs/claude-code) from Slack. Type a message in a Slack channel, get a response from Claude Code running on your machine — like a remote terminal.
+
+Supports **multiple parallel conversations** via Slack threads, with session persistence across restarts.
 
 ## Quick Start
 
@@ -31,10 +33,12 @@ Talk to [Claude Code](https://docs.anthropic.com/en/docs/claude-code) from Slack
     "scopes": {
       "bot": [
         "chat:write",
+        "reactions:read",
         "reactions:write",
         "channels:history",
         "groups:history",
-        "files:read"
+        "files:read",
+        "files:write"
       ]
     }
   },
@@ -42,7 +46,8 @@ Talk to [Claude Code](https://docs.anthropic.com/en/docs/claude-code) from Slack
     "event_subscriptions": {
       "bot_events": [
         "message.channels",
-        "message.groups"
+        "message.groups",
+        "reaction_added"
       ]
     },
     "interactivity": {
@@ -82,37 +87,43 @@ npm run build
 npm start
 ```
 
-Type a message in the Slack channel. Claude Code will respond.
+Type a message in the Slack channel. Claude Code will respond in a thread.
 
 ## How It Works
 
 ```
-You type in Slack
-     |
-Slack Bot (Socket Mode) picks it up instantly
-     |
-Spawns: claude -p "<message>" --resume <sessionId> --output-format stream-json --allowedTools ...
-     |
-Posts "Thinking..." --> live-updates with streamed tokens --> posts final response
-     |
-Thread replies contain each intermediate step (tool use, thinking)
+You type a message in the channel
+     ↓
+Bot creates a thread and replies: "Working..."
+     ↓
+Spawns: claude -p "<message>" --resume <sessionId> --output-format stream-json
+     ↓
+Status message live-updates with last 5 activity steps
+     ↓
+On completion: status replaced with final response, activity log uploaded as snippet
 ```
 
-Each message spawns a fresh `claude -p` process with `--resume` to maintain conversation context. Tool permissions are pre-approved via `--allowedTools` so Claude never stalls waiting for terminal input.
+Each top-level message starts a **new session** in its own thread. Reply in a thread to continue that conversation. Multiple threads can run in parallel.
 
-The top-level message shows the latest response. Click into the thread to see the full chain of thinking and tool use.
+### Thread Lifecycle
 
-## Commands
+1. **Post a message** in the channel → new thread, new Claude session
+2. **Reply in the thread** → continues the same session (`--resume`)
+3. **React with :x:** on any message in the thread → permanently kills that session
+4. Sessions **auto-archive after 48 hours** of inactivity (configurable)
+5. Sessions **persist across restarts** via `.slack-bridge/sessions.json`
 
-Type these in the Slack channel:
+### What You See
 
-| Command | What it does |
-|---------|-------------|
-| `!reset` | Clear session, start a fresh conversation |
-| `!abort` | Kill the current Claude run |
-| `!status` | Show if Claude is busy and the current session ID |
+- **👀 reaction** on your message while Claude is working
+- **Status message** in the thread showing the last 5 tool uses / assistant outputs
+- **✅ reaction** when complete, status message replaced with final response
+- **Activity log** uploaded as a collapsible snippet in the thread
+- **⚠️ reaction** if something errors
 
-Sending a new message while Claude is working automatically aborts the previous run.
+### Activity Log
+
+All intermediate steps (tool use, thinking, results) are written to a per-session log file at `<working-dir>/.slack-bridge/logs/`. When Claude finishes, the log is uploaded to the thread as a snippet so you can inspect the full chain of reasoning without it cluttering the conversation.
 
 ## File Attachments
 
@@ -139,21 +150,27 @@ All via environment variables in `.env`:
 | `CLAUDE_MODEL` | (Claude Code default) | Model override |
 | `CLAUDE_PERMISSION_MODE` | `default` | `default`, `acceptEdits`, or `bypassPermissions` |
 | `CLAUDE_SYSTEM_PROMPT` | (none) | Additional system prompt appended to Claude's default |
+| `CLAUDE_MAX_BUDGET_USD` | (none) | Cost limit per session (sets `--max-turns 50`) |
 
 ### Bridge
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `BRIDGE_STREAM` | `true` | Live-update messages as tokens stream in |
+| `BRIDGE_STREAM` | `true` | Live-update status messages as Claude works |
+| `BRIDGE_MAX_CONCURRENT` | `5` | Max parallel sessions |
+| `BRIDGE_SESSION_TTL_HOURS` | `48` | Hours of inactivity before a session is archived |
 
 ## Project Structure
 
 ```
 src/
-  index.ts              # Orchestrator: wires Slack events to Claude subprocess
-  slack-bot.ts          # Slack Bolt Socket Mode wrapper
+  index.ts              # Orchestrator: routes Slack events to sessions
+  slack-bot.ts          # Slack Bolt Socket Mode wrapper + thread/reaction handling
   claude-session.ts     # Claude CLI subprocess manager + NDJSON parser
+  session-manager.ts    # Multi-session lifecycle, persistence, cleanup
+  activity-log.ts       # Per-session append-only activity logger
   message-chunker.ts    # Splits long responses for Slack's message limit
+  slack-format.ts       # Markdown → Slack mrkdwn conversion
   config.ts             # Environment variable loading + validation
   types.ts              # TypeScript interfaces for Claude's stream-json events
 ```
