@@ -1,5 +1,5 @@
 import { writeFile, mkdir, rm } from "fs/promises";
-import { join } from "path";
+import { join, basename } from "path";
 import { loadConfig } from "./config.js";
 import { SlackBot, SlackFile } from "./slack-bot.js";
 import { SessionManager, ManagedSession } from "./session-manager.js";
@@ -127,7 +127,7 @@ async function main() {
 
     function buildStatus(): string {
       if (recentActivity.length === 0) return "_Working..._";
-      const lines = recentActivity.map((l) => `\`${l}\``).join("\n");
+      const lines = recentActivity.map((l) => `> ${l}`).join("\n");
       return `_Working..._\n${lines}`;
     }
 
@@ -148,7 +148,7 @@ async function main() {
         if (!url) continue;
         try {
           const data = await slackBot.downloadFile(url);
-          const destPath = join(uploadDir, file.name);
+          const destPath = join(uploadDir, basename(file.name));
           await writeFile(destPath, data);
           downloadedPaths.push(destPath);
         } catch (err) {
